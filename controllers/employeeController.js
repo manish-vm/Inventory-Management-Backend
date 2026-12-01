@@ -10,13 +10,13 @@ const findScopedRole = (roleId, user, roleFor) => {
   return Role.findOne({
     _id: roleId,
     dealerId: user.dealerId || null,
-    roleFor: targetRole
+    roleFor: Array.isArray(targetRole) ? { $in: targetRole } : targetRole
   });
 };
 
 const finalStageRoleTypeFor = (userRole) => userRole === 'inspector'
   ? 'inspectorFinalStages'
-  : 'finalStages';
+  : ['employeeFinalStages', 'finalStages'];
 
 const stagesFromRole = (role) => {
   const stages = (role?.permissions || []).flatMap((category) =>

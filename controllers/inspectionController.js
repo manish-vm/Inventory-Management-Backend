@@ -437,7 +437,7 @@ const getCurrentQrForCodes = async (codes = []) => {
     .lean();
 };
 
-const getAvailableCountForStage = async (codes = [], stageNumber) => {
+const getAvailableCountForStage = async (codes = [], stageNumber, session = null) => {
   const normalizedCodes = codes.filter(Boolean);
   const normalizedStageNumber = Number(stageNumber);
   if (!normalizedCodes.length || !Number.isFinite(normalizedStageNumber)) return 0;
@@ -445,10 +445,10 @@ const getAvailableCountForStage = async (codes = [], stageNumber) => {
   const productStages = await ProductStage.find({
     code: { $in: normalizedCodes },
     stageNumber: normalizedStageNumber
-  }).lean();
+  }).session(session).lean();
 
   const productStageCount = productStages.reduce((sum, row) => {
-    const pending = Number(row.pendingCount);
+    const pending = row.pendingCount == null ? NaN : Number(row.pendingCount);
     if (Number.isFinite(pending)) return sum + Math.max(pending, 0);
     const available = Number(row.availableQuantity || 0);
     const processed = Number(row.acceptedCount || 0)
@@ -461,14 +461,14 @@ const getAvailableCountForStage = async (codes = [], stageNumber) => {
   const qrCount = await QRCode.countDocuments({
     code: { $in: normalizedCodes },
     currentStage: normalizedStageNumber
-  });
+  }).session(session);
   if (qrCount > 0) return qrCount;
 
   const processingStages = await ProcessingStage.find({
     code: { $in: normalizedCodes },
     stageNumber: normalizedStageNumber,
     $or: [{ qrId: { $exists: false } }, { qrId: null }]
-  }).lean();
+  }).session(session).lean();
 
   return processingStages.reduce((sum, row) => {
     const input = Number(row.inputQuantity || 0);
@@ -479,43 +479,19 @@ const getAvailableCountForStage = async (codes = [], stageNumber) => {
   }, 0);
 };
 
-const getFinalStageAvailability = async (codes = [], stageNumber, stageName) => {
+const getFinalStageAvailability = async (codes = [], stageNumber) => {
   const normalizedCodes = codes.filter(Boolean);
-  const queuedCount = normalizedCodes.length
-    ? await getAvailableCountForStage(normalizedCodes, stageNumber)
-    : 0;
-  if (!normalizedCodes.length || !Number.isFinite(Number(stageNumber))) {
-    return { availableCount: queuedCount, inspectionCompleted: false };
+  const availableCount = await getAvailableCountForStage(normalizedCodes, stageNumber);
+  if (availableCount > 0 || !normalizedCodes.length || !Number.isFinite(Number(stageNumber))) {
+    return { availableCount, inspectionCompleted: false };
   }
 
-  const products = await Product.find({ code: { $in: normalizedCodes } })
-    .select('numberOfItems')
-    .lean();
-  const configuredQuantity = products.reduce(
-    (sum, product) => sum + Math.max(Number(product.numberOfItems) || 0, 0),
-    0
-  );
-  const availableCount = Math.max(queuedCount, configuredQuantity);
-  const previousInspections = await InspectionFormResponse.find({
+  const previousInspection = await InspectionFormResponse.exists({
     code: { $in: normalizedCodes },
-    $or: [
-      { finalStage: true, stageNumber: Number(stageNumber) },
-      ...(stageName ? [{ stageName }] : [])
-    ]
-  }).select('acceptedCount rejectedCount reworkCount').lean();
-  const inspectedCount = previousInspections.reduce(
-    (sum, response) => sum
-      + Number(response.acceptedCount || 0)
-      + Number(response.rejectedCount || 0)
-      + Number(response.reworkCount || 0),
-    0
-  );
-  const remainingCount = Math.max(availableCount - inspectedCount, 0);
-
-  return {
-    availableCount: remainingCount,
-    inspectionCompleted: inspectedCount > 0 && remainingCount === 0
-  };
+    finalStage: true,
+    stageNumber: Number(stageNumber)
+  });
+  return { availableCount, inspectionCompleted: Boolean(previousInspection) };
 };
 
 const buildEmployeeStageRows = async ({ codes = [], stages = [], employee, productId, currentStageNumber, finalStage = false }) => {
@@ -535,9 +511,9 @@ const buildEmployeeStageRows = async ({ codes = [], stages = [], employee, produ
       const isCurrent = Number(stage.stageNumber) === Number(currentStageNumber);
       const assignedStageNumbers = rolePermission?.stageNumbers || [];
       const isAssigned = !isRoleScopedWorker(employee)
-        || (rolePermission?.allowed && (finalStage || assignedStageNumbers.length === 0 || assignedStageNumbers.includes(Number(stage.stageNumber))));
+        || (rolePermission?.allowed && (assignedStageNumbers.length === 0 || assignedStageNumbers.includes(Number(stage.stageNumber))));
       const availability = finalStage
-        ? await getFinalStageAvailability(normalizedCodes, stage.stageNumber, stage.stageName)
+        ? await getFinalStageAvailability(normalizedCodes, stage.stageNumber)
         : {
             availableCount: normalizedCodes.length
               ? await getAvailableCountForStage(normalizedCodes, stage.stageNumber)
@@ -713,6 +689,27 @@ exports.searchProductsForEmployee = async (req, res) => {
       .limit(50)
       .select('_id productName code')
       .lean();
+
+    if (isFinalStage) {
+      const rows = await Promise.all(productRows.filter((product) => product.code).map(async (product) => {
+        const { stages } = await resolveProductContext(product.code, { finalStagesOnly: true });
+        const stageRows = await buildEmployeeStageRows({
+          codes: [product.code], stages, employee: req.user, productId: product._id, finalStage: true
+        });
+        const assignedStages = stageRows.filter((stage) => stage.isAssigned);
+        const currentStage = assignedStages.find((stage) => stage.selectable) || assignedStages[0];
+        if (!currentStage) return null;
+        return {
+          productId: product._id,
+          productName: product.productName,
+          code: product.code,
+          batchNo: '',
+          availableCount: currentStage.availableCount,
+          currentStage: currentStage.stageNumber
+        };
+      }));
+      return res.json(rows.filter(Boolean).slice(0, 20));
+    }
 
     // Requirement: employee portal dropdown/list should show each product ONCE (union by productName),
     // even if multiple QR codes exist for the same code/productName.
@@ -914,7 +911,9 @@ exports.getBatchProductForEmployee = async (req, res) => {
         }
         return res.status(403).json({ message: `This product is not assigned to your ${roleLabel}` });
       }
-      const matchedProducts = await Product.find({ productName: productMatch.productName, ...productScope }).select('code').lean();
+      const matchedProducts = isFinalStage
+        ? [productMatch]
+        : await Product.find({ productName: productMatch.productName, ...productScope }).select('code').lean();
       const codes = matchedProducts.map((p) => p.code).filter(Boolean);
 
       const currentQr = await getCurrentQrForCodes(codes);
@@ -922,19 +921,20 @@ exports.getBatchProductForEmployee = async (req, res) => {
       const primaryCode = currentQr?.code || codes[0] || productMatch.code;
       const { config, stages } = await resolveProductContext(primaryCode, { finalStagesOnly: isFinalStage });
       const preliminaryStageRows = await buildEmployeeStageRows({ codes, stages, employee: req.user, productId: productMatch._id, finalStage: isFinalStage });
-      const firstAvailableStage = preliminaryStageRows.find((stage) => Number(stage.availableCount || 0) > 0);
-      const currentStageNumber = firstAvailableStage?.stageNumber || stages[0]?.stageNumber || 1;
+      const firstAvailableStage = preliminaryStageRows.find((stage) => isFinalStage ? stage.selectable : stage.availableCount > 0);
+      const firstAssignedStage = isFinalStage ? preliminaryStageRows.find((stage) => stage.isAssigned) : null;
+      if (isFinalStage && !firstAssignedStage) {
+        return res.status(403).json({ message: 'No configured final stage for this product is assigned to your role' });
+      }
+      const currentStageNumber = firstAvailableStage?.stageNumber || firstAssignedStage?.stageNumber || stages[0]?.stageNumber || 1;
       const currentStage = getStageByNumber(stages, currentStageNumber);
-      const stageRows = await buildEmployeeStageRows({ codes, stages, employee: req.user, productId: productMatch._id, currentStageNumber, finalStage: isFinalStage });
+      const stageRows = preliminaryStageRows.map((stage) => ({ ...stage, isCurrent: Number(stage.stageNumber) === Number(currentStageNumber) }));
 
-      if (['employee', 'inspector'].includes(req.user?.role) && !stageRows.some((stage) => stage.selectable)) {
-        const roleLabel = isFinalStage ? 'final stage role' : 'assigned role';
-        return res.status(403).json({ message: `This product is currently at ${currentStage.stageName}, which is not assigned to your ${roleLabel}` });
+      if (!isFinalStage && isRoleScopedWorker(req.user) && !stageRows.some((stage) => stage.selectable)) {
+        return res.status(403).json({ message: `This product is currently at ${currentStage.stageName}, which is not assigned to your assigned role` });
       }
 
-      const availableCount = isFinalStage
-        ? (await getFinalStageAvailability(codes, currentStageNumber, currentStage.stageName)).availableCount
-        : await getAvailableCountForStage(codes, currentStageNumber);
+      const availableCount = stageRows.find((stage) => stage.isCurrent)?.availableCount || 0;
 
       await InspectionScanLog.create({
         qrCode: currentQr?._id,
@@ -1008,10 +1008,17 @@ exports.getBatchProductForEmployee = async (req, res) => {
       const roleLabel = isFinalStage ? 'final stage role' : 'assigned role';
       return res.status(403).json({ message: `This product is not assigned to your ${roleLabel}` });
     }
-    const currentStageNumber = stages[0]?.stageNumber || 1;
+    const finalStageRows = isFinalStage
+      ? await buildEmployeeStageRows({ codes: [code], stages, employee: req.user, productId: resolvedProduct?._id, finalStage: true })
+      : [];
+    const finalStageRow = finalStageRows.find((stage) => stage.selectable) || finalStageRows.find((stage) => stage.isAssigned);
+    if (isFinalStage && !finalStageRow) {
+      return res.status(403).json({ message: 'No configured final stage for this product is assigned to your role' });
+    }
+    const currentStageNumber = finalStageRow?.stageNumber || stages[0]?.stageNumber || 1;
     const currentStage = getStageByNumber(stages, currentStageNumber);
     const availableCount = isFinalStage
-      ? (await getFinalStageAvailability([code], currentStageNumber, currentStage.stageName)).availableCount
+      ? finalStageRow.availableCount
       : await getAvailableCountForStage([code], currentStageNumber) ||
         qrCode?.quantity ||
         resolvedProduct?.quantity ||
@@ -1048,7 +1055,9 @@ exports.getBatchProductForEmployee = async (req, res) => {
         currentStageNumber
       },
       stage: currentStage,
-      stages: await buildEmployeeStageRows({ codes: [code], stages, employee: req.user, productId: resolvedProduct?._id, currentStageNumber, finalStage: isFinalStage }),
+      stages: isFinalStage
+        ? finalStageRows.map((stage) => ({ ...stage, isCurrent: stage === finalStageRow }))
+        : await buildEmployeeStageRows({ codes: [code], stages, employee: req.user, productId: resolvedProduct?._id, currentStageNumber }),
       forms: isFinalStage ? [] : (() => {
         const questions = currentStage?.reviewForm?.questions || currentStage?.reviewForm?.outcomes || [];
         return questions.length
@@ -1244,18 +1253,18 @@ exports.submitBatchInspectionResponse = async (req, res) => {
       return res.status(403).json({ message: `This product stage is not assigned to your ${roleLabel}` });
     }
     const isOpenIntakeStage = Number(stageNumber) === 1;
-    const stageAvailableCount = finalStage
-      ? (await getFinalStageAvailability([code], stageNumber, stageName)).availableCount
-      : await getAvailableCountForStage([code], stageNumber);
-    const hasStageQueue = await ProductStage.exists({ productId: resolvedProductId, stageNumber });
-    const availableCount = finalStage
-      ? stageAvailableCount
-      : hasStageQueue ? stageAvailableCount : Number(qrCode?.quantity || 0);
+    const hasStageQueue = !finalStage && await ProductStage.exists({ productId: resolvedProductId, stageNumber });
+    const availableCount = hasStageQueue
+      ? await getAvailableCountForStage([code], stageNumber)
+      : Number(qrCode?.quantity || 0);
     if (total <= 0) return res.status(400).json({ message: 'Enter at least one processed item' });
-    if ((finalStage || !isOpenIntakeStage) && total > availableCount) {
+    if (!finalStage && !isOpenIntakeStage && total > availableCount) {
       return res.status(400).json({ message: 'Quantity breakdown cannot exceed available item count' });
     }
     const stage = getStageByNumber(stages, stageNumber);
+    if (finalStage && Number(stage?.stageNumber) !== stageNumber) {
+      return res.status(400).json({ message: 'This final stage is not configured for the product' });
+    }
     const reportClassification = getInspectionClassification({
       productionLine,
       reportType,
@@ -1353,7 +1362,7 @@ exports.submitBatchInspectionResponse = async (req, res) => {
     );
     } // end !finalStage production mutations
 
-    await InspectionScanLog.create({
+    const scanLog = {
       qrCode: qrCode?._id,
       qrId: qrCode?.qrId || `${code}-${batchNo || 'batch'}`,
       itemId: qrCode?.qrId || '',
@@ -1375,9 +1384,9 @@ exports.submitBatchInspectionResponse = async (req, res) => {
         rejectedCount: counts.rejected,
         reworkCount: counts.rework
       }
-    });
+    };
 
-    const responseDoc = await InspectionFormResponse.create({
+    const inspectionResponse = {
 
       qrCode: qrCode?._id,
       productId: resolvedProductId,
@@ -1411,7 +1420,34 @@ exports.submitBatchInspectionResponse = async (req, res) => {
         toStageNumber: stageNumber,
         toStageName: stageName || stage?.stageName
       }
-    });
+    };
+
+    if (finalStage) {
+      const responseDoc = await mongoose.connection.transaction(async (session) => {
+        const pendingCount = await getAvailableCountForStage([code], stageNumber, session);
+        if (total > pendingCount) return null;
+
+        await ProductStage.updateOne(
+          { productId: resolvedProductId, stageNumber },
+          {
+            $setOnInsert: { code, stageName: stage.stageName, availableQuantity: pendingCount },
+            $set: { pendingCount: pendingCount - total },
+            $inc: { acceptedCount: counts.accepted, rejectedCount: counts.rejected, reworkCount: counts.rework }
+          },
+          { upsert: true, session }
+        );
+        await InspectionScanLog.create([scanLog], { session });
+        const [savedResponse] = await InspectionFormResponse.create([inspectionResponse], { session });
+        return savedResponse;
+      });
+      if (!responseDoc) {
+        return res.status(400).json({ message: 'Quantity breakdown cannot exceed available item count' });
+      }
+      return res.status(201).json({ message: 'Batch inspection submitted', response: responseDoc });
+    }
+
+    await InspectionScanLog.create(scanLog);
+    const responseDoc = await InspectionFormResponse.create(inspectionResponse);
 
     // Stage movement for batch (production stages only):
     // - Use only accepted/rejected/rework counts (not QR generator "quantity" notion).
